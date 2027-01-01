@@ -245,7 +245,24 @@ impl ConfigLoader {
         }
     }
 
-    /// Parse Shadowsocks URL format: ss://method:password@server:port#name
+    /// Decode a base64-encoded UTF-8 string, accepting standard/URL-safe and padded/unpadded variants.
+    fn decode_base64_utf8(input: &str) -> Option<String> {
+        let trimmed = input.trim();
+        let candidates = [
+            general_purpose::STANDARD.decode(trimmed),
+            general_purpose::STANDARD_NO_PAD.decode(trimmed),
+            general_purpose::URL_SAFE.decode(trimmed),
+            general_purpose::URL_SAFE_NO_PAD.decode(trimmed),
+        ];
+        for decoded in candidates.into_iter().flatten() {
+            if let Ok(s) = String::from_utf8(decoded) {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    /// Parse Shadowsocks URL format (plain, legacy full-base64, or SIP002 base64 userinfo)
     fn parse_shadowsocks_url(&self, url: &str) -> Result<ProxyConfig> {
         let url_without_scheme = url.strip_prefix("ss://").unwrap();
 
@@ -258,22 +275,24 @@ impl ConfigLoader {
             (url_without_scheme, "Shadowsocks".to_string())
         };
 
-        // Try to decode base64 if the config part looks like base64
-        let decoded_config =
-            if let Ok(decoded_bytes) = general_purpose::STANDARD.decode(config_part) {
-                if let Ok(decoded_str) = String::from_utf8(decoded_bytes) {
-                    decoded_str
-                } else {
-                    config_part.to_string()
-                }
-            } else {
-                config_part.to_string()
-            };
+        // Try legacy full-base64 format: ss://BASE64(method:password@server:port)#name
+        let decoded_config = if !config_part.contains('@') {
+            Self::decode_base64_utf8(config_part).unwrap_or_else(|| config_part.to_string())
+        } else {
+            config_part.to_string()
+        };
 
-        // Parse method:password@server:port
+        // Parse [method:password | base64(method:password)]@server:port[/?plugin=...]
         if let Some(at_pos) = decoded_config.rfind('@') {
             let auth_part = &decoded_config[..at_pos];
-            let server_part = &decoded_config[at_pos + 1..];
+            let server_part_raw = &decoded_config[at_pos + 1..];
+
+            // Strip optional SIP002 query parameters (e.g., /?plugin=...) and trailing slash
+            let server_part = server_part_raw
+                .split('?')
+                .next()
+                .unwrap_or(server_part_raw)
+                .trim_end_matches('/');
 
             // Parse server:port
             let (server, port) = if let Some(colon_pos) = server_part.rfind(':') {
@@ -286,10 +305,19 @@ impl ConfigLoader {
                 return Err(anyhow::anyhow!("Missing port in Shadowsocks URL"));
             };
 
-            // Parse method:password
-            let (cipher, password) = if let Some(colon_pos) = auth_part.find(':') {
-                let cipher = auth_part[..colon_pos].to_string();
-                let password = auth_part[colon_pos + 1..].to_string();
+            // Parse method:password (plain or SIP002 base64-encoded userinfo)
+            let decoded_auth = if auth_part.contains(':') {
+                auth_part.to_string()
+            } else {
+                let unescaped = urlencoding::decode(auth_part)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| auth_part.to_string());
+                Self::decode_base64_utf8(&unescaped).unwrap_or(unescaped)
+            };
+
+            let (cipher, password) = if let Some(colon_pos) = decoded_auth.find(':') {
+                let cipher = decoded_auth[..colon_pos].to_string();
+                let password = decoded_auth[colon_pos + 1..].to_string();
                 (cipher, password)
             } else {
                 return Err(anyhow::anyhow!("Invalid auth format in Shadowsocks URL"));
@@ -503,5 +531,72 @@ impl ConfigLoader {
 impl Default for ConfigLoader {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_shadowsocks_sip002_base64_userinfo() {
+        let loader = ConfigLoader::new();
+        // Matches issue #1 format: ss://<base64(method:password)>@host:port#<urlencoded_name>
+        let url = "ss://YWVzLTEyOC1nY206ZjZjODExMGItMWM5Ni00NWMyLWIwOTktN2E1YzMzYjRmODM1@example.com:31001#%F0%9F%87%AD%F0%9F%87%B0%20%E9%A6%99%E6%B8%AF%2001";
+        let proxy = loader
+            .parse_shadowsocks_url(url)
+            .expect("should parse SIP002 Shadowsocks URL with base64 userinfo");
+        assert_eq!(proxy.server, "example.com");
+        assert_eq!(proxy.port, 31001);
+        assert_eq!(proxy.name, "🇭🇰 香港 01");
+        assert_eq!(proxy.config.cipher.as_deref(), Some("aes-128-gcm"));
+        assert_eq!(
+            proxy.config.password.as_deref(),
+            Some("f6c8110b-1c96-45c2-b099-7a5c33b4f835")
+        );
+    }
+
+    #[test]
+    fn test_parse_shadowsocks_sip002_unpadded_urlsafe_and_plugin_query() {
+        let loader = ConfigLoader::new();
+        // chacha20-ietf-poly1305:my_secret-pass -> base64url without padding
+        let userinfo =
+            general_purpose::URL_SAFE_NO_PAD.encode("chacha20-ietf-poly1305:my_secret-pass");
+        let url = format!(
+            "ss://{userinfo}@ss.example.org:8388/?plugin=obfs-local%3Bobfs%3Dhttp#TestNode"
+        );
+        let proxy = loader
+            .parse_shadowsocks_url(&url)
+            .expect("should parse SIP002 Shadowsocks URL with unpadded base64url and plugin query");
+        assert_eq!(proxy.server, "ss.example.org");
+        assert_eq!(proxy.port, 8388);
+        assert_eq!(proxy.name, "TestNode");
+        assert_eq!(
+            proxy.config.cipher.as_deref(),
+            Some("chacha20-ietf-poly1305")
+        );
+        assert_eq!(proxy.config.password.as_deref(), Some("my_secret-pass"));
+    }
+
+    #[test]
+    fn test_parse_shadowsocks_legacy_full_base64_and_plain() {
+        let loader = ConfigLoader::new();
+        let legacy_b64 =
+            general_purpose::STANDARD.encode("aes-256-gcm:secret@legacy.example.com:443");
+        let legacy = loader
+            .parse_shadowsocks_url(&format!("ss://{legacy_b64}#Legacy"))
+            .expect("should parse legacy full-base64 Shadowsocks URL");
+        assert_eq!(legacy.server, "legacy.example.com");
+        assert_eq!(legacy.port, 443);
+        assert_eq!(legacy.config.cipher.as_deref(), Some("aes-256-gcm"));
+        assert_eq!(legacy.config.password.as_deref(), Some("secret"));
+
+        let plain = loader
+            .parse_shadowsocks_url("ss://aes-128-gcm:pass@plain.example.com:8443#Plain")
+            .expect("should parse plain Shadowsocks URL");
+        assert_eq!(plain.server, "plain.example.com");
+        assert_eq!(plain.port, 8443);
+        assert_eq!(plain.config.cipher.as_deref(), Some("aes-128-gcm"));
+        assert_eq!(plain.config.password.as_deref(), Some("pass"));
     }
 }
